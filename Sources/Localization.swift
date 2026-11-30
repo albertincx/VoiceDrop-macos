@@ -121,6 +121,11 @@ class Localization: ObservableObject {
         case translateButton
         case translatingProgress
         case translationResultLabel
+        case engineGoogle
+        case engineTranslateGemma
+        case localModelCachedBadge
+        case localModelLoadedBadge
+        case localModelLoadingStatus
 
         case recentRecordingsTitle
         case selectRecordingButton
@@ -346,6 +351,16 @@ class Localization: ObservableObject {
                 return lang == .en ? "Translating..." : "Перевод..."
             case .translationResultLabel:
                 return lang == .en ? "Translation:" : "Перевод:"
+            case .engineGoogle:
+                return "Google Translate"
+            case .engineTranslateGemma:
+                return lang == .en ? "TranslateGemma (Local)" : "TranslateGemma (Лок.)"
+            case .localModelCachedBadge:
+                return lang == .en ? "HF Cached" : "В кэше HF"
+            case .localModelLoadedBadge:
+                return lang == .en ? "Loaded" : "Загружена"
+            case .localModelLoadingStatus:
+                return lang == .en ? "Loading TranslateGemma..." : "Загрузка TranslateGemma..."
 
             case .recentRecordingsTitle:
                 return lang == .en ? "Recent Recordings:" : "Недавние записи:"

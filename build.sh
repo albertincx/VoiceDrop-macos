@@ -35,6 +35,10 @@ if [ -f Resources/AppIcon.icns ]; then
 fi
 cp transcribe.py "${RESOURCES_DIR}/transcribe.py"
 chmod +x "${RESOURCES_DIR}/transcribe.py"
+if [ -f translate.py ]; then
+    cp translate.py "${RESOURCES_DIR}/translate.py"
+    chmod +x "${RESOURCES_DIR}/translate.py"
+fi
 if [ -f denoise.py ]; then
     cp denoise.py "${RESOURCES_DIR}/denoise.py"
     chmod +x "${RESOURCES_DIR}/denoise.py"

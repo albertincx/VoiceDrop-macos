@@ -2,6 +2,13 @@ import Foundation
 import AppKit
 import Combine
 
+enum TranslationEngine: String, CaseIterable, Identifiable {
+    case google = "google"
+    case translateGemma = "translategemma"
+
+    var id: String { rawValue }
+}
+
 class TranscriptionService: ObservableObject {
     @Published var isTranscribing: Bool = false
     @Published var transcribedText: String = ""
@@ -10,6 +17,7 @@ class TranscriptionService: ObservableObject {
     @Published var errorMessage: String?
     @Published var copiedFeedback: Bool = false
     private static let selectedLanguageKey = "VoiceDrop.selectedSpokenLanguage"
+    private static let translationEngineKey = "VoiceDrop.translationEngine"
 
     @Published var selectedModel: String = "large-v3-turbo"
     @Published var selectedLanguage: String {
@@ -17,6 +25,15 @@ class TranscriptionService: ObservableObject {
             UserDefaults.standard.set(selectedLanguage, forKey: Self.selectedLanguageKey)
         }
     }
+
+    @Published var translationEngine: TranslationEngine {
+        didSet {
+            UserDefaults.standard.set(translationEngine.rawValue, forKey: Self.translationEngineKey)
+        }
+    }
+    @Published var isLocalTranslatorCached: Bool = false
+    @Published var isLocalTranslatorLoaded: Bool = false
+    @Published var isLocalTranslatorLoading: Bool = false
 
     @Published var isTranslating: Bool = false
     @Published var translatedText: String = ""
@@ -30,6 +47,51 @@ class TranscriptionService: ObservableObject {
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.selectedLanguageKey) ?? "auto"
         self.selectedLanguage = ["auto", "en", "ru", "de", "es", "fr"].contains(saved) ? saved : "auto"
+
+        let cached = Self.hasCachedTranslateGemma()
+        self.isLocalTranslatorCached = cached
+
+        if let savedEngineRaw = UserDefaults.standard.string(forKey: Self.translationEngineKey),
+           let savedEngine = TranslationEngine(rawValue: savedEngineRaw) {
+            self.translationEngine = savedEngine
+        } else {
+            self.translationEngine = cached ? .translateGemma : .google
+        }
+    }
+
+    deinit {
+        stopLocalTranslatorWorker()
+    }
+
+    static func hasCachedTranslateGemma() -> Bool {
+        let hfHub = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: hfHub,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+
+        for dir in entries where dir.lastPathComponent.hasPrefix("models--") && dir.lastPathComponent.lowercased().contains("translategemma") {
+            let snapshotsDir = dir.appendingPathComponent("snapshots", isDirectory: true)
+            guard let snaps = try? FileManager.default.contentsOfDirectory(
+                at: snapshotsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for snap in snaps {
+                let config = snap.appendingPathComponent("config.json")
+                if FileManager.default.fileExists(atPath: config.path),
+                   let files = try? FileManager.default.contentsOfDirectory(atPath: snap.path),
+                   files.contains(where: { $0.hasSuffix(".safetensors") }) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     func translateTargetShortName(for key: String) -> String {
@@ -75,6 +137,11 @@ class TranscriptionService: ObservableObject {
     }
 
     private var currentProcess: Process?
+    private var translateProcess: Process?
+    private var translateInputPipe: Pipe?
+    private var translateOutputHandle: FileHandle?
+    private var translateReadBuffer = Data()
+    private let translateQueue = DispatchQueue(label: "VoiceDrop.TranslateWorker", qos: .userInitiated)
 
     private func findPythonExecutable() -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -257,6 +324,225 @@ class TranscriptionService: ObservableObject {
     func translateText() {
         let source = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !isTranslating else { return }
+
+        switch translationEngine {
+        case .google:
+            translateWithGoogle(source: source)
+        case .translateGemma:
+            translateWithLocalModel(source: source)
+        }
+    }
+
+    private func findMLXPythonExecutable() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "/opt/anaconda3/bin/python3",
+            "\(home)/anaconda3/bin/python3",
+            "\(home)/miniconda3/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3"
+        ]
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    private func findTranslateScript() -> String? {
+        if let bundlePath = Bundle.main.path(forResource: "translate", ofType: "py") {
+            return bundlePath
+        }
+        let devScript = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("translate.py").path
+        if FileManager.default.fileExists(atPath: devScript) {
+            return devScript
+        }
+        if FileManager.default.fileExists(atPath: "translate.py") {
+            return URL(fileURLWithPath: "translate.py").path
+        }
+        return nil
+    }
+
+    private func readNextJSONLine() -> [String: Any]? {
+        guard let handle = translateOutputHandle else { return nil }
+        while true {
+            if let newlineRange = translateReadBuffer.firstRange(of: Data([0x0A])) {
+                let lineData = translateReadBuffer.subdata(in: 0..<newlineRange.lowerBound)
+                translateReadBuffer.removeSubrange(0..<newlineRange.upperBound)
+                if let lineStr = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !lineStr.isEmpty,
+                   let data = lineStr.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    return obj
+                }
+                continue
+            }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                return nil
+            }
+            translateReadBuffer.append(chunk)
+        }
+    }
+
+    private func ensureLocalTranslatorWorker() -> String? {
+        if let proc = translateProcess, proc.isRunning {
+            return nil
+        }
+
+        guard let pythonPath = findMLXPythonExecutable() else {
+            return Localization.shared.currentLanguage == .en
+                ? "Python with mlx-lm not found."
+                : "Не найден Python с mlx-lm."
+        }
+        guard let scriptPath = findTranslateScript() else {
+            return Localization.shared.currentLanguage == .en
+                ? "translate.py script not found."
+                : "Скрипт перевода translate.py не найден."
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.arguments = [scriptPath]
+
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        proc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            return Localization.shared.currentLanguage == .en
+                ? "Failed to start TranslateGemma worker: \(error.localizedDescription)"
+                : "Не удалось запустить TranslateGemma: \(error.localizedDescription)"
+        }
+
+        self.translateProcess = proc
+        self.translateInputPipe = inPipe
+        self.translateOutputHandle = outPipe.fileHandleForReading
+        self.translateReadBuffer = Data()
+
+        DispatchQueue.main.async {
+            self.isLocalTranslatorLoading = true
+        }
+
+        while let msg = readNextJSONLine() {
+            if let status = msg["status"] as? String {
+                if status == "ready" {
+                    DispatchQueue.main.async {
+                        self.isLocalTranslatorLoading = false
+                        self.isLocalTranslatorLoaded = true
+                        self.isLocalTranslatorCached = true
+                    }
+                    return nil
+                }
+            }
+            if let err = msg["error"] as? String {
+                stopLocalTranslatorWorker()
+                return err
+            }
+        }
+
+        stopLocalTranslatorWorker()
+        return Localization.shared.currentLanguage == .en
+            ? "TranslateGemma worker exited unexpectedly while loading."
+            : "Процесс TranslateGemma завершился при загрузке."
+    }
+
+    private func stopLocalTranslatorWorker() {
+        if let inPipe = translateInputPipe,
+           let quitData = "{\"cmd\":\"quit\"}\n".data(using: .utf8) {
+            try? inPipe.fileHandleForWriting.write(contentsOf: quitData)
+        }
+        translateProcess?.terminate()
+        translateProcess = nil
+        translateInputPipe = nil
+        translateOutputHandle = nil
+        translateReadBuffer = Data()
+        DispatchQueue.main.async {
+            self.isLocalTranslatorLoaded = false
+            self.isLocalTranslatorLoading = false
+        }
+    }
+
+    private func translateWithLocalModel(source: String) {
+        let sourceLang = detectedLanguage.isEmpty ? selectedLanguage : detectedLanguage
+        let targetLang = targetTranslateLanguage
+
+        DispatchQueue.main.async {
+            self.isTranslating = true
+            self.errorMessage = nil
+        }
+
+        translateQueue.async { [weak self] in
+            guard let self = self else { return }
+
+            if let loadError = self.ensureLocalTranslatorWorker() {
+                DispatchQueue.main.async {
+                    self.isTranslating = false
+                    self.isLocalTranslatorLoading = false
+                    self.errorMessage = loadError
+                }
+                return
+            }
+
+            let payload: [String: Any] = [
+                "text": source,
+                "source_lang": sourceLang,
+                "target_lang": targetLang
+            ]
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+                  var lineData = String(data: jsonData, encoding: .utf8)?.data(using: .utf8) else {
+                DispatchQueue.main.async {
+                    self.isTranslating = false
+                }
+                return
+            }
+            lineData.append(0x0A)
+
+            do {
+                try self.translateInputPipe?.fileHandleForWriting.write(contentsOf: lineData)
+            } catch {
+                self.stopLocalTranslatorWorker()
+                DispatchQueue.main.async {
+                    self.isTranslating = false
+                    self.errorMessage = error.localizedDescription
+                }
+                return
+            }
+
+            if let response = self.readNextJSONLine() {
+                if let err = response["error"] as? String {
+                    DispatchQueue.main.async {
+                        self.isTranslating = false
+                        self.errorMessage = err
+                    }
+                } else if let translated = response["translated"] as? String {
+                    DispatchQueue.main.async {
+                        self.isTranslating = false
+                        self.translatedText = translated
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self.isTranslating = false
+                    }
+                }
+            } else {
+                self.stopLocalTranslatorWorker()
+                DispatchQueue.main.async {
+                    self.isTranslating = false
+                    self.errorMessage = Localization.shared.currentLanguage == .en
+                        ? "TranslateGemma returned no output."
+                        : "TranslateGemma не вернула результат."
+                }
+            }
+        }
+    }
+
+    private func translateWithGoogle(source: String) {
 
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
         components?.queryItems = [

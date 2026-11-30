@@ -719,6 +719,20 @@ struct ContentView: View {
                     Text(transcriber.statusMessage)
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
+
+                    if transcriber.translationEngine == .translateGemma {
+                        Spacer()
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(transcriber.isLocalTranslatorLoaded ? Color.green : (transcriber.isLocalTranslatorCached ? Color.blue : Color.orange))
+                                .frame(width: 6, height: 6)
+                            Text(transcriber.isLocalTranslatorLoaded
+                                 ? loc.t(.localModelLoadedBadge)
+                                 : (transcriber.isLocalTranslatorCached ? loc.t(.localModelCachedBadge) : "HF"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 }
             }
 
@@ -731,7 +745,16 @@ struct ContentView: View {
 
                     Spacer()
 
-                    // Target Translate Language Picker + Translate Button (Google Translate API)
+                    // Translation Engine Picker (Google Translate vs Local TranslateGemma)
+                    Picker("", selection: $transcriber.translationEngine) {
+                        Text(loc.t(.engineGoogle)).tag(TranslationEngine.google)
+                        Text(loc.t(.engineTranslateGemma)).tag(TranslationEngine.translateGemma)
+                    }
+                    .pickerStyle(.menu)
+                    .frame(width: 165)
+                    .disabled(transcriber.isTranslating)
+
+                    // Target Translate Language Picker + Translate Button
                     Picker("", selection: $transcriber.targetTranslateLanguage) {
                         ForEach(transcriber.translateTargetKeys, id: \.self) { key in
                             Text(transcriber.translateTargetShortName(for: key)).tag(key)
@@ -748,9 +771,9 @@ struct ContentView: View {
                             if transcriber.isTranslating {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text(loc.t(.translatingProgress))
+                                Text(transcriber.isLocalTranslatorLoading ? loc.t(.localModelLoadingStatus) : loc.t(.translatingProgress))
                             } else {
-                                Image(systemName: "globe")
+                                Image(systemName: transcriber.translationEngine == .translateGemma ? "cpu" : "globe")
                                 Text(loc.t(.translateButton))
                             }
                         }
